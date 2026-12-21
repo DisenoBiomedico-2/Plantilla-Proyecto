@@ -1,0 +1,121 @@
+name: Nombre de rama válido
+
+# Publica el estado "nombre-de-rama-valido" sobre el commit del PR: falla si
+# la rama tiene el nombre genérico que GitHub asigna por defecto al editar
+# un archivo desde la web ("usuario-patch-N") o no es mínimamente
+# descriptiva. No necesita la API de GitHub para decidir -- el nombre de la
+# rama ya viene en el evento -- solo para publicar el resultado.
+#
+# Excepción (2026-12-19): un PR cuyo único cambio es crear o modificar
+# USO-IA.md pasa con cualquier nombre de rama (editarlo desde la web crea
+# ramas "usuario-patch-N").
+#
+# Si falla, también deja (y mantiene actualizado) un comentario explicando
+# cómo corregirlo SIN cerrar el PR: renombrar la rama desde la pestaña
+# Branches (GitHub migra el PR abierto solo), no borrarla y crear una nueva
+# con otro nombre (eso sí cierra el PR y obliga a abrir otro desde cero).
+#
+# Pensado para agregarse como status check requerido al ruleset
+# "pr-obligatorio" (ver crear_ruleset_pr_obligatorio.sh en curso-admin),
+# junto al de "concepto-de-aprobacion".
+#
+# Convención sugerida (no exigida por esta validación): "<issue>-slug-descriptivo",
+# ej. "14-marco-teorico" -- liga la rama al Issue sin pedir que se escriba dos veces.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  statuses: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  validar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar nombre de rama
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RAMA: ${{ github.head_ref }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          generico='^[A-Za-z0-9._-]+-patch-[0-9]+$'
+          descriptivo='^[A-Za-z0-9]+(-[A-Za-z0-9]+)+$'
+
+          estado="success"
+          descripcion="Nombre de rama válido: $RAMA"
+
+          if [[ "$RAMA" =~ $generico ]]; then
+            estado="failure"
+            descripcion="'$RAMA' es el nombre genérico que da GitHub por defecto. Usa uno descriptivo, ej. 'marco-teorico'."
+          elif [[ ! "$RAMA" =~ $descriptivo || ${#RAMA} -lt 6 ]]; then
+            estado="failure"
+            descripcion="'$RAMA' no es suficientemente descriptivo. Usa palabras separadas por guion, ej. 'diseno-de-detalle'."
+          fi
+
+          solo_declaracion="$(gh api "repos/$REPO/pulls/$PR/files?per_page=100" --jq 'length == 1 and .[0].filename == "USO-IA.md" and (.[0].status == "added" or .[0].status == "modified")')"
+          if [[ "$solo_declaracion" == "true" ]]; then
+            estado="success"
+            descripcion="PR que solo cambia USO-IA.md: no se valida el nombre de la rama"
+          fi
+
+          echo "Resultado: $estado -- $descripcion"
+
+          gh api "repos/$REPO/statuses/$SHA" \
+            -f state="$estado" \
+            -f context="nombre-de-rama-valido" \
+            -f description="${descripcion:0:140}" \
+            --silent
+
+          cat > comentario_rama.js <<'NODE'
+          'use strict';
+          // Deja (y mantiene actualizado) un comentario en el PR explicando como
+          // corregir un nombre de rama invalido SIN cerrar el PR. Se incrusta en
+          // nombre-de-rama-valido.yml. Misma logica de "marca HTML + update en vez de
+          // recrear" que concepto-de-aprobacion.yml.
+          const { execFileSync } = require('child_process');
+
+          const MARCA = '<!-- nombre-de-rama-valido -->';
+          const { REPO, PR, RAMA, ESTADO, DESCRIPCION } = process.env;
+
+          function cuerpo() {
+            if (ESTADO === 'success') {
+              return [MARCA, '### Nombre de rama válido', '', DESCRIPCION].join('\n');
+            }
+            return [
+              MARCA,
+              '### El nombre de la rama no es válido',
+              '',
+              DESCRIPCION,
+              '',
+              `**Para corregirlo**: ve a la pestaña [Branches](https://github.com/${REPO}/branches) del repo, busca \`${RAMA}\`, haz clic en el ícono de lápiz (rename) y ponle un nombre descriptivo (ej. \`marco-teorico\`, \`4-estado-del-arte\`).`,
+              '',
+              `**Esto va a cerrar este PR -- es normal, no es un error.** Tu trabajo no se pierde: sigue en la rama, solo con otro nombre. Después de renombrarla, abre un PR nuevo desde ahí (*Pull requests* → *New pull request* → elige \`${RAMA}\` ya renombrada en el selector **compare**).`,
+              '',
+              'Si ya habías llenado la descripción de este PR, cópiala antes de que se cierre (va a seguir visible en la lista de Pull Requests, filtro *Closed*) y pégala en el PR nuevo -- no hace falta escribirla otra vez.',
+              '',
+              'Para que esto no te vuelva a pasar: crea la rama con un nombre descriptivo *antes* de crear o editar archivos (selector de ramas → escribe el nombre → *Create branch*), en vez de editar un archivo directamente desde `main`.',
+            ].join('\n');
+          }
+
+          function listarComentarios() {
+            const out = execFileSync('gh', ['api', `repos/${REPO}/issues/${PR}/comments?per_page=100`]);
+            return JSON.parse(out.toString());
+          }
+
+          const existente = listarComentarios().find((c) => (c.body || '').includes(MARCA));
+
+          if (ESTADO === 'failure') {
+            if (existente) {
+              execFileSync('gh', ['api', '-X', 'PATCH', `repos/${REPO}/issues/comments/${existente.id}`, '-F', 'body=@-'], { input: cuerpo() });
+            } else {
+              execFileSync('gh', ['api', '-X', 'POST', `repos/${REPO}/issues/${PR}/comments`, '-F', 'body=@-'], { input: cuerpo() });
+            }
+          } else if (existente) {
+            execFileSync('gh', ['api', '-X', 'PATCH', `repos/${REPO}/issues/comments/${existente.id}`, '-F', 'body=@-'], { input: cuerpo() });
+          }
+          NODE
+          ESTADO="$estado" DESCRIPCION="$descripcion" node comentario_rama.js

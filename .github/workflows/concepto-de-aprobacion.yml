@@ -13,6 +13,9 @@ name: Concepto de aprobación
 #   Hallazgos: lo que encontraste, aunque sea "no encontré diferencias".
 #   Decisión: por qué apruebas.
 #
+# Exentos tambien los PR que solo crean o modifican USO-IA.md. Un "Request
+# changes" vigente bloquea.
+#
 # Debe tener al menos 80 caracteres, y TODAS las aprobaciones del PR deben
 # traerlo. Una aprobación sin concepto, o con uno que no cumple, deja el
 # estado en rojo y el PR no se puede fusionar. Quedan exentos los PR que no
@@ -22,7 +25,7 @@ name: Concepto de aprobación
 # sobre .github/workflows/**). No usa secretos propios: solo GITHUB_TOKEN.
 on:
   pull_request:
-    types: [opened, reopened, synchronize, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review, edited]
   pull_request_review:
     types: [submitted, edited, dismissed]
 
@@ -40,6 +43,10 @@ concurrency:
 
 jobs:
   evaluar:
+    # Solo PR hacia la rama por defecto. El estado queda en el commit, asi que un
+    # PR hacia otra rama (con un diff mas chico) podria dejar en verde un commit
+    # que despues se intenta fusionar a main.
+    if: github.event.pull_request.base.ref == github.event.repository.default_branch
     runs-on: ubuntu-latest
     steps:
       - name: Evaluar el concepto de las aprobaciones
@@ -71,6 +78,11 @@ jobs:
           //     tildes ni mayusculas. Debe haber al menos una aprobacion.
           //   - Exencion: un PR que no cambia ningun archivo (changed_files = 0), como los
           //     de sincronizacion con main, no requiere concepto.
+          //   - Exencion (2026-12-19): un PR cuyo UNICO cambio es crear o modificar
+          //     USO-IA.md (declaracion de uso de IA) no requiere concepto ni aprobacion.
+          //     Renombrar otro archivo a ese nombre no exime.
+          //   - Si algun revisor tiene "Request changes" vigente, falla. Antes lo hacia
+          //     GitHub al exigir 1 aprobacion; el ruleset ahora exige 0.
 
           // Texto del estado cuando falla (decidido por Oscar, 2026-10-21): en la caja de
           // fusion aparece como "x concepto-de-aprobacion <- Click aqui para detalles de
@@ -87,6 +99,15 @@ jobs:
             if (d.largo < minChars) partes.push(`${d.largo} de ${minChars} caracteres`);
             if (d.faltan.length) partes.push(`faltan: ${d.faltan.join(', ')}`);
             return `@${d.usuario} (${partes.join('; ')})`;
+          }
+
+          const ARCHIVO_EXENTO = 'USO-IA.md';
+
+          // archivos: respuesta de GET pulls/{n}/files.
+          function soloDeclaracion(archivos) {
+            if (!Array.isArray(archivos) || archivos.length !== 1) return false;
+            const a = archivos[0];
+            return a.filename === ARCHIVO_EXENTO && (a.status === 'added' || a.status === 'modified');
           }
 
           function evaluar(reviews, autor, opts) {
@@ -107,6 +128,16 @@ jobs:
               if (!['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) continue;
               vigente.set(u, r);
             }
+            const pidenCambios = [...vigente.values()].filter((r) => r.state === 'CHANGES_REQUESTED');
+            if (pidenCambios.length > 0) {
+              return { ok: false, motivo: 'cambios_pedidos', minChars, descripcion: TEXTO_ERROR, detalle: [], fallidas: [], pidenCambios: pidenCambios.map((r) => r.user.login) };
+            }
+
+            // Va despues de "cambios pedidos": quien pidio cambios sigue bloqueando.
+            if (opts && opts.soloDeclaracion) {
+              return { ok: true, exento: true, exencion: 'declaracion', descripcion: `PR que solo cambia ${ARCHIVO_EXENTO}: no requiere concepto`, detalle: [] };
+            }
+
             const aprobaciones = [...vigente.values()].filter((r) => r.state === 'APPROVED');
             if (aprobaciones.length === 0) {
               return { ok: false, motivo: 'sin_aprobacion', minChars, descripcion: TEXTO_ERROR, detalle: [], fallidas: [] };
@@ -135,21 +166,23 @@ jobs:
             };
           }
 
-          module.exports = { evaluar, MIN_CHARS, ETIQUETAS };
+          module.exports = { evaluar, soloDeclaracion, MIN_CHARS, ETIQUETAS };
 
-          // Uso en el workflow: node evaluar_concepto.js reviews.json AUTOR CAMBIOS -> imprime JSON.
+          // Uso en el workflow: node evaluar_concepto.js reviews.json AUTOR CAMBIOS [files.json] -> imprime JSON.
           // CAMBIOS es el numero de archivos cambiados del PR (vacio = desconocido, no exenta).
           if (require.main === module) {
             const fs = require('fs');
-            const [archivo, autor, cambiosTxt] = process.argv.slice(2);
+            const [archivo, autor, cambiosTxt, archivosPr] = process.argv.slice(2);
             const reviews = JSON.parse(fs.readFileSync(archivo, 'utf8'));
             const cambios = cambiosTxt !== undefined && cambiosTxt !== '' && !Number.isNaN(Number(cambiosTxt)) ? Number(cambiosTxt) : undefined;
-            const r = evaluar(reviews, autor, { cambiosArchivos: cambios });
+            const solo = !!archivosPr && soloDeclaracion(JSON.parse(fs.readFileSync(archivosPr, 'utf8')));
+            const r = evaluar(reviews, autor, { cambiosArchivos: cambios, soloDeclaracion: solo });
             console.log(JSON.stringify(r));
           }
           NODE
           cambios="$(gh api "repos/$REPO/pulls/$PR" --jq .changed_files)"
-          resultado="$(node evaluar_concepto.js reviews.json "$AUTOR" "$cambios")"
+          gh api "repos/$REPO/pulls/$PR/files?per_page=100" > archivos.json
+          resultado="$(node evaluar_concepto.js reviews.json "$AUTOR" "$cambios" archivos.json)"
           echo "$resultado"
           echo "$resultado" > resultado.json
 
@@ -211,7 +244,7 @@ jobs:
             if (resultado.exento) {
               return {
                 soloSiExiste: true,
-                cuerpo: [MARCA, '### Concepto de aprobación', '', 'Este PR no cambia ningún archivo: no requiere concepto.'].join('\n'),
+                cuerpo: [MARCA, '### Concepto de aprobación', '', resultado.exencion === 'declaracion' ? 'Este PR solo cambia `USO-IA.md`: no requiere concepto ni aprobación.' : 'Este PR no cambia ningún archivo: no requiere concepto.'].join('\n'),
               };
             }
 
@@ -236,6 +269,14 @@ jobs:
                   'Si hay algo por corregir, no apruebes: usa *Request changes*.',
                   ...guia,
                 ].join('\n'),
+              };
+            }
+
+            if (resultado.motivo === 'cambios_pedidos') {
+              const quienes = (resultado.pidenCambios || []).map((u) => '@' + u).join(', ');
+              return {
+                soloSiExiste: false,
+                cuerpo: [MARCA, '### Hay cambios pedidos sin resolver', '', quienes + ' pidió cambios. El PR no se puede fusionar hasta que vuelva a revisar y apruebe (o se descarte esa revisión).', ...guia].join('\n'),
               };
             }
 

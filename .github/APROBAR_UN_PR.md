@@ -39,4 +39,5 @@ Decisión: apruebo porque el documento cumple lo pedido en el issue.
 - Cada vez que el autor sube un cambio nuevo al PR, las aprobaciones anteriores se descartan y hay que aprobar de nuevo, con concepto.
 - Si hay varias aprobaciones en el PR, todas deben traer concepto.
 - Los PR que no cambian ningún archivo (por ejemplo, los de sincronización con `main`) no requieren concepto.
+- Un PR que solo crea o modifica `USO-IA.md` (la declaración de uso de IA) no requiere aprobación ni concepto. Si cambia cualquier otro archivo junto con él, sí.
 - Si la aprobación no cumple, el estado `concepto-de-aprobacion` queda en rojo en la caja de fusión del final del PR y dice qué falta.
